@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# app.py —— 对话型文件问答助手（Streamlit + DeepSeek）
+# app.py —— 对话型文件问答助手（Streamlit + DeepSeek，微信式气泡）
 import os
 import sys
 import tempfile
@@ -104,6 +104,33 @@ def stream_answer(doc_text, history):
 # ================= 页面 =================
 st.set_page_config(page_title="文件问答助手", layout="centered")
 
+# 微信式气泡样式（粉色）
+st.html(
+    """
+    <style>
+    div[class*="st-key-u_"] {
+        width: fit-content !important;
+        max-width: 78% !important;
+        margin-left: auto !important;
+        margin-right: 0 !important;
+        background: #F9A8D4 !important;
+        border-radius: 12px 2px 12px 12px !important;
+        padding: 9px 13px !important;
+    }
+    div[class*="st-key-a_"] {
+        width: fit-content !important;
+        max-width: 78% !important;
+        margin-left: 0 !important;
+        margin-right: auto !important;
+        background: #FFF1F7 !important;
+        border: 1px solid #F9A8D4 !important;
+        border-radius: 2px 12px 12px 12px !important;
+        padding: 9px 13px !important;
+    }
+    </style>
+    """
+)
+
 # ---- 密码门禁 ----
 if APP_PASSWORD and not st.session_state.get("authed"):
     st.title("请输入访问密码")
@@ -156,22 +183,7 @@ with st.sidebar:
             )
     st.caption(f"本会话已提问：{st.session_state.count} / {MAX_TURNS}")
 
-# ---- 标题：只在一开始显示，开口后隐藏 ----
-if not st.session_state.messages:
-    st.title("文件问答助手")
-    st.caption("上传 Word/PDF，然后像聊天一样提问")
-
-# ---- 历史对话：无头像，普通一来一回 ----
-for msg in st.session_state.messages:
-    if msg["role"] == "user":
-        with st.container(border=True):
-            st.markdown(msg["content"])
-            if msg.get("file"):
-                st.caption(f"文件：{msg['file']}")
-    else:
-        st.markdown(msg["content"])
-
-# ---- 输入 ----
+# ---- 先取输入，用于判断"是否刚开始" ----
 prompt = st.chat_input(
     "上传文件或输入问题（点左侧附件按钮传 Word/PDF）",
     accept_file=True,
@@ -179,6 +191,20 @@ prompt = st.chat_input(
     submit_mode="disable",
 )
 
+# ---- 标题：没有历史且本次没提交时才显示 ----
+if not st.session_state.messages and prompt is None:
+    st.title("文件问答助手")
+    st.caption("上传 Word/PDF，然后像聊天一样提问")
+
+# ---- 历史对话（微信气泡） ----
+for i, msg in enumerate(st.session_state.messages):
+    key = f"u_{i}" if msg["role"] == "user" else f"a_{i}"
+    with st.container(key=key):
+        st.markdown(msg["content"])
+        if msg.get("file"):
+            st.caption(f"文件：{msg['file']}")
+
+# ---- 处理新输入 ----
 if prompt is not None:
     user_text = getattr(prompt, "text", "") or ""
     files = getattr(prompt, "files", []) or []
@@ -213,23 +239,26 @@ if prompt is not None:
         user_text = "请帮我总结这份文件的要点。" if files else "（请先上传一份文件）"
 
     st.session_state.count += 1
+    user_index = len(st.session_state.messages)
     st.session_state.messages.append(
         {"role": "user", "content": user_text, "file": (files[0].name if files else None)}
     )
 
-    with st.container(border=True):
+    # 你的消息：右侧粉色气泡
+    with st.container(key=f"u_{user_index}"):
         st.markdown(user_text)
         if files:
             st.caption(f"文件：{files[0].name}")
 
-    # 3) 生成回复：显示不带脸的小转圈，回答完自动消失
-    with st.spinner("AI 正在回答…"):
-        try:
-            response = st.write_stream(
-                stream_answer(st.session_state.doc_text, st.session_state.messages)
-            )
-        except Exception as e:
-            st.error(f"AI 调用失败：{e}")
-            response = None
+    # AI 的消息：左侧浅粉色气泡
+    with st.container(key=f"a_{user_index + 1}"):
+        with st.spinner("AI 正在回答…"):
+            try:
+                response = st.write_stream(
+                    stream_answer(st.session_state.doc_text, st.session_state.messages)
+                )
+            except Exception as e:
+                st.error(f"AI 调用失败：{e}")
+                response = None
     if response:
         st.session_state.messages.append({"role": "assistant", "content": response})
