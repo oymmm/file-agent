@@ -1,0 +1,24 @@
+[server]
+showEmailPrompt = false
+
+[theme]
+base = "light"
+primaryColor = "#DB2777"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#FDF2F8"
+textColor = "#2B1620"
+linkColor = "#DB2777"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+baseRadius = "12px"
+buttonRadius = "10px"
+paddingTop = "2rem"
+paddingBottom = "3rem"
+
+[theme.sidebar]
+backgroundColor = "#3B0A2A"
+secondaryBackgroundColor = "#4C0F37"
+textColor = "#FCE7F3"
+borderColor = "#6D1B4E"
+primaryColor = "#F472B6"
+linkColor = "#F9A8D4"
