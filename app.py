@@ -16,7 +16,7 @@ from openai import OpenAI
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-MAX_DOC_CHARS = 20000   # 文档喂给模型的最大字符数（控制成本）
+MAX_DOC_CHARS = 80000   # 发给模型的最大字符数（超长文档会截取）
 MAX_TURNS = 20          # 每个会话最多提问次数（防刷）
 
 
@@ -102,11 +102,11 @@ def stream_answer(doc_text, history):
 
 
 # ================= 页面 =================
-st.set_page_config(page_title="文件问答助手", page_icon="💬", layout="centered")
+st.set_page_config(page_title="文件问答助手", layout="centered")
 
 # ---- 密码门禁 ----
 if APP_PASSWORD and not st.session_state.get("authed"):
-    st.title("🔒 请输入访问密码")
+    st.title("请输入访问密码")
     pwd = st.text_input("访问密码", type="password")
     if st.button("进入", type="primary"):
         if pwd == APP_PASSWORD:
@@ -116,21 +116,17 @@ if APP_PASSWORD and not st.session_state.get("authed"):
             st.error("密码不正确")
     st.stop()
 
-st.title("💬 文件问答助手")
-st.caption("上传 Word/PDF，然后像聊天一样提问")
-
 if not API_KEY or "粘贴" in API_KEY:
     st.error("还没有配置 DeepSeek API Key。请设置 DEEPSEEK_API_KEY（云端）或 api_key.txt（本地）。")
     st.stop()
-
-if not APP_PASSWORD:
-    st.warning("当前未设置访问密码。公开部署前，务必在 secrets 里设置 APP_PASSWORD，否则任何人都能用你的额度。")
 
 # ---- 状态初始化 ----
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "doc_text" not in st.session_state:
     st.session_state.doc_text = ""
+if "doc_full" not in st.session_state:
+    st.session_state.doc_full = ""
 if "doc_name" not in st.session_state:
     st.session_state.doc_name = ""
 if "count" not in st.session_state:
@@ -142,22 +138,42 @@ with st.sidebar:
     if st.button("新建对话", type="primary", width="stretch"):
         st.session_state.messages = []
         st.session_state.doc_text = ""
+        st.session_state.doc_full = ""
         st.session_state.doc_name = ""
         st.session_state.count = 0
         st.rerun()
-    st.caption("上传文件：在下方聊天框点「📎」选择 Word/PDF。")
+    st.caption("上传文件：在下方聊天框点左侧的附件按钮选择 Word/PDF。")
     if st.session_state.doc_name:
         st.caption(f"当前文档：{st.session_state.doc_name}")
+        st.caption(f"全文共 {len(st.session_state.doc_full)} 字")
+        with st.expander("查看全文"):
+            st.text_area(
+                "全文",
+                st.session_state.doc_full,
+                height=300,
+                disabled=True,
+                label_visibility="collapsed",
+            )
     st.caption(f"本会话已提问：{st.session_state.count} / {MAX_TURNS}")
 
-# ---- 显示历史 ----
+# ---- 标题：只在一开始显示，开口后隐藏 ----
+if not st.session_state.messages:
+    st.title("文件问答助手")
+    st.caption("上传 Word/PDF，然后像聊天一样提问")
+
+# ---- 历史对话：无头像，普通一来一回 ----
 for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
+    if msg["role"] == "user":
+        with st.container(border=True):
+            st.markdown(msg["content"])
+            if msg.get("file"):
+                st.caption(f"文件：{msg['file']}")
+    else:
         st.markdown(msg["content"])
 
 # ---- 输入 ----
 prompt = st.chat_input(
-    "上传文件或输入问题（点左侧📎传 Word/PDF）",
+    "上传文件或输入问题（点左侧附件按钮传 Word/PDF）",
     accept_file=True,
     file_type=["docx", "pdf", "doc"],
     submit_mode="disable",
@@ -178,11 +194,15 @@ if prompt is not None:
         if not new_text.strip():
             st.error("没读到文字：这个文件很可能是扫描件/图片版 PDF，里面没有文字层，AI 无法处理。")
             st.stop()
-        if len(new_text) > MAX_DOC_CHARS:
-            new_text = new_text[:MAX_DOC_CHARS]
-            st.info(f"文档较长，已截取前 {MAX_DOC_CHARS} 字。")
-        st.session_state.doc_text = new_text
+        st.session_state.doc_full = new_text
         st.session_state.doc_name = uploaded.name
+        if len(new_text) > MAX_DOC_CHARS:
+            st.session_state.doc_text = new_text[:MAX_DOC_CHARS]
+            st.caption(
+                f"全文 {len(new_text)} 字，超出单次上限，本次用前 {MAX_DOC_CHARS} 字回答。"
+            )
+        else:
+            st.session_state.doc_text = new_text
 
     # 2) 次数限制
     if st.session_state.count >= MAX_TURNS:
@@ -193,15 +213,17 @@ if prompt is not None:
         user_text = "请帮我总结这份文件的要点。" if files else "（请先上传一份文件）"
 
     st.session_state.count += 1
-    st.session_state.messages.append({"role": "user", "content": user_text})
+    st.session_state.messages.append(
+        {"role": "user", "content": user_text, "file": (files[0].name if files else None)}
+    )
 
-    with st.chat_message("user"):
+    with st.container(border=True):
         st.markdown(user_text)
         if files:
-            st.caption(f"📎 {files[0].name}")
+            st.caption(f"文件：{files[0].name}")
 
-    # 3) 生成回复
-    with st.chat_message("assistant"):
+    # 3) 生成回复：显示不带脸的小转圈，回答完自动消失
+    with st.spinner("AI 正在回答…"):
         try:
             response = st.write_stream(
                 stream_answer(st.session_state.doc_text, st.session_state.messages)
