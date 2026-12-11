@@ -104,7 +104,7 @@ def stream_answer(doc_text, history):
 
 
 def with_thinking_timer(placeholder, generator):
-    """在生成器运行期间，用后台线程实时显示"思考中 X.Xs"，结束自动消失。"""
+    """在生成器运行期间，用后台线程实时显示"我在想了，等我 X.Xs"，结束自动消失。"""
     from streamlit.runtime.scriptrunner_utils.script_run_context import (
         add_script_run_ctx,
         get_script_run_ctx,
@@ -121,7 +121,7 @@ def with_thinking_timer(placeholder, generator):
             return
         while not stop.is_set():
             try:
-                placeholder.markdown(f"思考中 {time.time() - start:.1f}s")
+                placeholder.markdown(f"我在想了，等我 {time.time() - start:.1f}s")
             except Exception:
                 return
             time.sleep(0.1)
