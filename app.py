@@ -3,6 +3,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -101,10 +103,47 @@ def stream_answer(doc_text, history):
             yield chunk.choices[0].delta.content
 
 
+def with_thinking_timer(placeholder, generator):
+    """在生成器运行期间，用后台线程实时显示"思考中 X.Xs"，结束自动消失。"""
+    from streamlit.runtime.scriptrunner_utils.script_run_context import (
+        add_script_run_ctx,
+        get_script_run_ctx,
+    )
+
+    ctx = get_script_run_ctx()
+    stop = threading.Event()
+    start = time.time()
+
+    def ticker():
+        try:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        except Exception:
+            return
+        while not stop.is_set():
+            try:
+                placeholder.markdown(f"思考中 {time.time() - start:.1f}s")
+            except Exception:
+                return
+            time.sleep(0.1)
+
+    t = threading.Thread(target=ticker, daemon=True)
+    t.start()
+    try:
+        for chunk in generator:
+            yield chunk
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+        try:
+            placeholder.empty()
+        except Exception:
+            pass
+
+
 # ================= 页面 =================
 st.set_page_config(page_title="文件问答助手", layout="centered")
 
-# 微信式气泡样式（粉色）
+# 微信式气泡样式
 st.html(
     """
     <style>
@@ -250,15 +289,18 @@ if prompt is not None:
         if files:
             st.caption(f"文件：{files[0].name}")
 
-    # AI 的消息：左侧浅粉色气泡
+    # AI 的消息：左侧浅粉色气泡（思考时实时计时）
     with st.container(key=f"a_{user_index + 1}"):
-        with st.spinner("AI 正在回答…"):
-            try:
-                response = st.write_stream(
-                    stream_answer(st.session_state.doc_text, st.session_state.messages)
+        timer_slot = st.empty()
+        try:
+            response = st.write_stream(
+                with_thinking_timer(
+                    timer_slot,
+                    stream_answer(st.session_state.doc_text, st.session_state.messages),
                 )
-            except Exception as e:
-                st.error(f"AI 调用失败：{e}")
-                response = None
+            )
+        except Exception as e:
+            st.error(f"AI 调用失败：{e}")
+            response = None
     if response:
         st.session_state.messages.append({"role": "assistant", "content": response})
