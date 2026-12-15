@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
-# app.py —— 对话型文件问答助手（Streamlit + DeepSeek，微信式气泡）
+# app.py —— 对话型文件问答助手（Streamlit + DeepSeek + RAG 检索，微信式气泡）
 import os
+import re
 import sys
 import tempfile
-import threading
-import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -18,8 +17,12 @@ from openai import OpenAI
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-MAX_DOC_CHARS = 80000   # 发给模型的最大字符数（超长文档会截取）
-MAX_TURNS = 20          # 每个会话最多提问次数（防刷）
+MAX_DISPLAY_CHARS = 200000   # 侧边栏"查看全文"最多显示这么多字
+MAX_TURNS = 20               # 每个会话最多提问次数
+TOP_K = 4                    # 每次检索取最相关的几段
+CHUNK_TARGET = 200           # 每段目标字数
+CHUNK_MAX = 400              # 每段最大字数
+SUMMARY_WORDS = ("总结", "概括", "摘要", "概述", "主要内容", "讲了什么")
 
 
 def get_setting(name, local_file=None):
@@ -40,18 +43,59 @@ API_KEY = get_setting("DEEPSEEK_API_KEY", os.path.join(HERE, "api_key.txt"))
 APP_PASSWORD = get_setting("APP_PASSWORD")
 
 
+def _split_sentences(text):
+    parts = re.split(r"(?<=[。！？；!?;\n])", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def make_chunks(blocks, source, target=CHUNK_TARGET, max_len=CHUNK_MAX):
+    """把若干段落/句子拼成 150~400 字的小段，并标注来源。"""
+    chunks = []
+    buf = ""
+    for block in blocks:
+        for sent in _split_sentences(block):
+            if len(sent) > max_len:
+                for k in range(0, len(sent), target):
+                    piece = sent[k:k + target]
+                    if buf:
+                        chunks.append({"text": buf, "source": source})
+                        buf = ""
+                    chunks.append({"text": piece, "source": source})
+                continue
+            if len(buf) + len(sent) <= max_len:
+                buf = buf + sent if buf else sent
+            else:
+                if buf:
+                    chunks.append({"text": buf, "source": source})
+                buf = sent
+    if buf:
+        chunks.append({"text": buf, "source": source})
+    return chunks
+
+
 def read_file(path):
+    """返回 (全文, 分块列表)。分块 = [{"text": ..., "source": ...}, ...]"""
     lower = path.lower()
+    name = os.path.basename(path)
     if lower.endswith(".docx"):
         doc = docx.Document(path)
         lines = [p.text for p in doc.paragraphs]
         for table in doc.tables:
             for row in table.rows:
                 lines.append("  |  ".join(c.text for c in row.cells))
-        return "\n".join(lines)
+        full = "\n".join(lines)
+        chunks = make_chunks([x for x in lines if x.strip()], name)
+        return full, chunks
     if lower.endswith(".pdf"):
+        pages = []
+        chunks = []
         with pdfplumber.open(path) as pdf:
-            return "\n".join((p.extract_text() or "") for p in pdf.pages)
+            for i, page in enumerate(pdf.pages, start=1):
+                t = page.extract_text() or ""
+                pages.append(t)
+                if t.strip():
+                    chunks.extend(make_chunks([t], f"{name} 第 {i} 页"))
+        return "\n".join(pages), chunks
     raise RuntimeError("只支持 .docx 和 .pdf")
 
 
@@ -76,68 +120,59 @@ def extract_uploaded(uploaded):
                 pass
 
 
-def build_messages(doc_text, history):
-    if doc_text:
+def build_index(chunks):
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(1, 3))
+    matrix = vectorizer.fit_transform([c["text"] for c in chunks])
+    return vectorizer, matrix
+
+
+def retrieve(chunks, vectorizer, matrix, question, top_k=TOP_K):
+    qv = vectorizer.transform([question])
+    scores = (matrix @ qv.T).toarray().ravel()
+    order = scores.argsort()[::-1]
+    return [chunks[i] for i in order[:top_k] if scores[i] > 0]
+
+
+def is_summary_question(q):
+    return any(w in q for w in SUMMARY_WORDS)
+
+
+def sample_chunks(chunks, k=8):
+    if len(chunks) <= k:
+        return chunks
+    step = len(chunks) / k
+    return [chunks[int(i * step)] for i in range(k)]
+
+
+def build_messages(chunks, history):
+    if chunks:
+        ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in chunks)
         system = (
-            "你是一个严谨的文件问答助手。用户上传了一份文档，你要只根据这份文档的内容回答，"
-            "不要编造文档里没有的信息。如果文档里没有答案，就直说「文档里没提到」。"
-            "\n\n【文档内容开始】\n" + doc_text + "\n【文档内容结束】"
+            "你是一个严谨的文件问答助手。你只能依据下面提供的原文片段回答，"
+            "不要编造。回答时请注明出处（引用方括号里的来源）。"
+            "如果片段里没有答案，就直说「文档里没提到」。"
+            "\n\n【原文片段开始】\n" + ctx + "\n【原文片段结束】"
         )
     else:
-        system = "你是一个文件问答助手。用户还没有上传文档，请提醒他先上传 Word 或 PDF 文件。"
+        system = "你是一个文件问答助手。目前没有检索到相关原文。"
     recent = history[-12:] if len(history) > 12 else history
     return [{"role": "system", "content": system}] + [
         {"role": m["role"], "content": m["content"]} for m in recent
     ]
 
 
-def stream_answer(doc_text, history):
+def stream_answer(chunks, history):
     client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
     stream = client.chat.completions.create(
         model="deepseek-chat",
-        messages=build_messages(doc_text, history),
+        messages=build_messages(chunks, history),
         stream=True,
     )
     for chunk in stream:
         if chunk.choices and chunk.choices[0].delta.content:
             yield chunk.choices[0].delta.content
-
-
-def with_thinking_timer(placeholder, generator):
-    """在生成器运行期间，用后台线程实时显示"我在想了，等我 X.Xs"，结束自动消失。"""
-    from streamlit.runtime.scriptrunner_utils.script_run_context import (
-        add_script_run_ctx,
-        get_script_run_ctx,
-    )
-
-    ctx = get_script_run_ctx()
-    stop = threading.Event()
-    start = time.time()
-
-    def ticker():
-        try:
-            add_script_run_ctx(threading.current_thread(), ctx)
-        except Exception:
-            return
-        while not stop.is_set():
-            try:
-                placeholder.markdown(f"我在想了，等我 {time.time() - start:.1f}s")
-            except Exception:
-                return
-            time.sleep(0.1)
-
-    t = threading.Thread(target=ticker, daemon=True)
-    t.start()
-    try:
-        for chunk in generator:
-            yield chunk
-    finally:
-        stop.set()
-        t.join(timeout=1.0)
-        try:
-            placeholder.empty()
-        except Exception:
-            pass
 
 
 # ================= 页面 =================
@@ -189,33 +224,41 @@ if not API_KEY or "粘贴" in API_KEY:
 # ---- 状态初始化 ----
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "doc_text" not in st.session_state:
-    st.session_state.doc_text = ""
 if "doc_full" not in st.session_state:
     st.session_state.doc_full = ""
 if "doc_name" not in st.session_state:
     st.session_state.doc_name = ""
 if "count" not in st.session_state:
     st.session_state.count = 0
+if "rag_chunks" not in st.session_state:
+    st.session_state.rag_chunks = []
+if "rag_vectorizer" not in st.session_state:
+    st.session_state.rag_vectorizer = None
+if "rag_matrix" not in st.session_state:
+    st.session_state.rag_matrix = None
 
 # ---- 侧边栏 ----
 with st.sidebar:
     st.header("操作")
     if st.button("新建对话", type="primary", width="stretch"):
         st.session_state.messages = []
-        st.session_state.doc_text = ""
         st.session_state.doc_full = ""
         st.session_state.doc_name = ""
         st.session_state.count = 0
+        st.session_state.rag_chunks = []
+        st.session_state.rag_vectorizer = None
+        st.session_state.rag_matrix = None
         st.rerun()
     st.caption("上传文件：在下方聊天框点左侧的附件按钮选择 Word/PDF。")
     if st.session_state.doc_name:
         st.caption(f"当前文档：{st.session_state.doc_name}")
-        st.caption(f"全文共 {len(st.session_state.doc_full)} 字")
+        st.caption(
+            f"全文 {len(st.session_state.doc_full)} 字，切分 {len(st.session_state.rag_chunks)} 段"
+        )
         with st.expander("查看全文"):
             st.text_area(
                 "全文",
-                st.session_state.doc_full,
+                st.session_state.doc_full[:MAX_DISPLAY_CHARS],
                 height=300,
                 disabled=True,
                 label_visibility="collapsed",
@@ -242,40 +285,76 @@ for i, msg in enumerate(st.session_state.messages):
         st.markdown(msg["content"])
         if msg.get("file"):
             st.caption(f"文件：{msg['file']}")
+        if msg.get("refs"):
+            with st.expander("查看引用的原文"):
+                for r in msg["refs"]:
+                    st.caption(f"来源：{r['source']}")
+                    st.text(r["text"])
 
 # ---- 处理新输入 ----
 if prompt is not None:
     user_text = getattr(prompt, "text", "") or ""
     files = getattr(prompt, "files", []) or []
 
-    # 1) 处理上传的文件
+    # 1) 处理上传的文件：切分 + 建检索索引
     if files:
         uploaded = files[0]
         try:
-            new_text = extract_uploaded(uploaded)
+            new_text, new_chunks = extract_uploaded(uploaded)
         except Exception as e:
             st.error(f"读取文件失败：{e}")
             st.stop()
         if not new_text.strip():
             st.error("没读到文字：这个文件很可能是扫描件/图片版 PDF，里面没有文字层，AI 无法处理。")
             st.stop()
+        try:
+            with st.spinner("正在切分并建立检索索引…"):
+                vectorizer, matrix = build_index(new_chunks)
+        except ImportError:
+            st.error(
+                "缺少 scikit-learn。请在 requirements.txt 里加上 scikit-learn 并重新部署"
+                "（本地运行：py -m pip install scikit-learn）。"
+            )
+            st.stop()
+        except Exception as e:
+            st.error(f"建立检索索引失败：{e}")
+            st.stop()
         st.session_state.doc_full = new_text
         st.session_state.doc_name = uploaded.name
-        if len(new_text) > MAX_DOC_CHARS:
-            st.session_state.doc_text = new_text[:MAX_DOC_CHARS]
-            st.caption(
-                f"全文 {len(new_text)} 字，超出单次上限，本次用前 {MAX_DOC_CHARS} 字回答。"
-            )
-        else:
-            st.session_state.doc_text = new_text
+        st.session_state.rag_chunks = new_chunks
+        st.session_state.rag_vectorizer = vectorizer
+        st.session_state.rag_matrix = matrix
 
     # 2) 次数限制
     if st.session_state.count >= MAX_TURNS:
         st.warning("本会话提问次数已达上限。请点左侧「新建对话」或刷新页面重新开始。")
         st.stop()
 
+    if not st.session_state.rag_chunks:
+        st.info("请先上传一份 Word/PDF 文件，再提问。")
+        st.stop()
+
+    default_summary = False
     if not user_text:
-        user_text = "请帮我总结这份文件的要点。" if files else "（请先上传一份文件）"
+        if files:
+            user_text = "请帮我总结这份文件的要点。"
+            default_summary = True
+        else:
+            user_text = "请先上传一份文件。"
+
+    # 3) 检索最相关的原文片段
+    hits = retrieve(
+        st.session_state.rag_chunks,
+        st.session_state.rag_vectorizer,
+        st.session_state.rag_matrix,
+        user_text,
+        TOP_K,
+    )
+    if not hits and (default_summary or is_summary_question(user_text)):
+        hits = sample_chunks(st.session_state.rag_chunks, 8)
+    if not hits:
+        st.info("没有搜到相关原文，可以试试文件里用到的关键词。")
+        st.stop()
 
     st.session_state.count += 1
     user_index = len(st.session_state.messages)
@@ -283,24 +362,26 @@ if prompt is not None:
         {"role": "user", "content": user_text, "file": (files[0].name if files else None)}
     )
 
-    # 你的消息：右侧粉色气泡
     with st.container(key=f"u_{user_index}"):
         st.markdown(user_text)
         if files:
             st.caption(f"文件：{files[0].name}")
 
-    # AI 的消息：左侧浅粉色气泡（思考时实时计时）
+    # 4) 生成回复（只把检索到的片段发给 AI）
     with st.container(key=f"a_{user_index + 1}"):
-        timer_slot = st.empty()
-        try:
-            response = st.write_stream(
-                with_thinking_timer(
-                    timer_slot,
-                    stream_answer(st.session_state.doc_text, st.session_state.messages),
+        with st.spinner("AI 正在回答…"):
+            try:
+                response = st.write_stream(
+                    stream_answer(hits, st.session_state.messages)
                 )
-            )
-        except Exception as e:
-            st.error(f"AI 调用失败：{e}")
-            response = None
+            except Exception as e:
+                st.error(f"AI 调用失败：{e}")
+                response = None
+        with st.expander("查看引用的原文"):
+            for r in hits:
+                st.caption(f"来源：{r['source']}")
+                st.text(r["text"])
     if response:
-        st.session_state.messages.append({"role": "assistant", "content": response})
+        st.session_state.messages.append(
+            {"role": "assistant", "content": response, "refs": hits}
+        )
