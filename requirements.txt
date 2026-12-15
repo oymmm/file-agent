@@ -2,3 +2,4 @@ streamlit>=1.57
 python-docx
 pdfplumber
 openai
+scikit-learn
