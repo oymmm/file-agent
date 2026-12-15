@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 # app.py —— 对话型文件问答助手（Streamlit + DeepSeek + RAG 检索，微信式气泡）
+import hashlib
+import hmac
 import os
 import re
 import sys
@@ -41,6 +43,39 @@ def get_setting(name, local_file=None):
 
 API_KEY = get_setting("DEEPSEEK_API_KEY", os.path.join(HERE, "api_key.txt"))
 APP_PASSWORD = get_setting("APP_PASSWORD")
+
+
+def get_users():
+    """从 Secrets 的 [users] 读取「用户名 -> 密码」。"""
+    try:
+        raw = st.secrets["users"]
+        return {str(k): str(v) for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+USERS = get_users()
+
+
+def verify_password(stored, given):
+    """密码对比。支持明文，也支持以 sha256: 开头的哈希值。"""
+    if stored.startswith("sha256:"):
+        return hmac.compare_digest(
+            stored[7:].encode("utf-8"),
+            hashlib.sha256(given.encode("utf-8")).hexdigest().encode("utf-8"),
+        )
+    return hmac.compare_digest(stored.encode("utf-8"), given.encode("utf-8"))
+
+
+def clear_chat_state():
+    """清空当前用户的对话与文档状态。"""
+    st.session_state.messages = []
+    st.session_state.doc_full = ""
+    st.session_state.doc_name = ""
+    st.session_state.count = 0
+    st.session_state.rag_chunks = []
+    st.session_state.rag_vectorizer = None
+    st.session_state.rag_matrix = None
 
 
 def _split_sentences(text):
@@ -205,23 +240,7 @@ st.html(
     """
 )
 
-# ---- 密码门禁 ----
-if APP_PASSWORD and not st.session_state.get("authed"):
-    st.title("请输入访问密码")
-    pwd = st.text_input("访问密码", type="password")
-    if st.button("进入", type="primary"):
-        if pwd == APP_PASSWORD:
-            st.session_state.authed = True
-            st.rerun()
-        else:
-            st.error("密码不正确")
-    st.stop()
-
-if not API_KEY or "粘贴" in API_KEY:
-    st.error("还没有配置 DeepSeek API Key。请设置 DEEPSEEK_API_KEY（云端）或 api_key.txt（本地）。")
-    st.stop()
-
-# ---- 状态初始化 ----
+# ---- 状态初始化（放在登录前，登录时就用得上） ----
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "doc_full" not in st.session_state:
@@ -237,17 +256,52 @@ if "rag_vectorizer" not in st.session_state:
 if "rag_matrix" not in st.session_state:
     st.session_state.rag_matrix = None
 
+# ---- 登录门禁：每个用户用自己的用户名 + 密码 ----
+if not st.session_state.get("user"):
+    if USERS:
+        st.title("登录")
+        st.caption("请输入你的用户名和密码")
+        login_user = st.text_input("用户名", key="login_user")
+        login_pwd = st.text_input("密码", type="password", key="login_pwd")
+        if st.button("登录", type="primary"):
+            if login_user in USERS and verify_password(USERS[login_user], login_pwd):
+                clear_chat_state()
+                st.session_state.user = login_user
+                st.rerun()
+            else:
+                st.error("用户名或密码错误")
+        st.stop()
+    elif APP_PASSWORD:
+        # 兜底：没配 [users] 时，用原来的共享密码
+        st.title("请输入访问密码")
+        pwd = st.text_input("访问密码", type="password")
+        if st.button("进入", type="primary"):
+            if pwd == APP_PASSWORD:
+                clear_chat_state()
+                st.session_state.user = "共享账号"
+                st.rerun()
+            else:
+                st.error("密码不正确")
+        st.stop()
+    else:
+        st.error("还没有配置账号。请在 Streamlit Secrets 里加上 [users] 段落。")
+        st.stop()
+
+if not API_KEY or "粘贴" in API_KEY:
+    st.error("还没有配置 DeepSeek API Key。请设置 DEEPSEEK_API_KEY（云端）或 api_key.txt（本地）。")
+    st.stop()
+
 # ---- 侧边栏 ----
 with st.sidebar:
+    st.caption(f"当前用户：{st.session_state.get('user', '')}")
+    if st.button("退出登录", width="stretch"):
+        clear_chat_state()
+        st.session_state.pop("user", None)
+        st.rerun()
+
     st.header("操作")
     if st.button("新建对话", type="primary", width="stretch"):
-        st.session_state.messages = []
-        st.session_state.doc_full = ""
-        st.session_state.doc_name = ""
-        st.session_state.count = 0
-        st.session_state.rag_chunks = []
-        st.session_state.rag_vectorizer = None
-        st.session_state.rag_matrix = None
+        clear_chat_state()
         st.rerun()
     st.caption("上传文件：在下方聊天框点左侧的附件按钮选择 Word/PDF。")
     if st.session_state.doc_name:
