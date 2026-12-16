@@ -74,8 +74,7 @@ def clear_chat_state():
     st.session_state.doc_name = ""
     st.session_state.count = 0
     st.session_state.rag_chunks = []
-    st.session_state.rag_vectorizer = None
-    st.session_state.rag_matrix = None
+    st.session_state.rag_embeddings = None
 
 
 def _split_sentences(text):
@@ -155,19 +154,29 @@ def extract_uploaded(uploaded):
                 pass
 
 
+@st.cache_resource(show_spinner=False)
+def get_embedder():
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer("BAAI/bge-small-zh-v1.5")
+
+
 def build_index(chunks):
-    from sklearn.feature_extraction.text import TfidfVectorizer
-
-    vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(1, 3))
-    matrix = vectorizer.fit_transform([c["text"] for c in chunks])
-    return vectorizer, matrix
+    model = get_embedder()
+    texts = [c["text"] for c in chunks]
+    return model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
 
 
-def retrieve(chunks, vectorizer, matrix, question, top_k=TOP_K):
-    qv = vectorizer.transform([question])
-    scores = (matrix @ qv.T).toarray().ravel()
-    order = scores.argsort()[::-1]
-    return [chunks[i] for i in order[:top_k] if scores[i] > 0]
+def retrieve(chunks, embeddings, question, top_k=TOP_K):
+    model = get_embedder()
+    q = model.encode(
+        ["为这个句子生成表示以用于检索相关文章：" + question],
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+    sims = (embeddings @ q.T).ravel()
+    order = sims.argsort()[::-1]
+    return [chunks[i] for i in order[:top_k] if sims[i] > 0]
 
 
 def is_summary_question(q):
@@ -251,10 +260,8 @@ if "count" not in st.session_state:
     st.session_state.count = 0
 if "rag_chunks" not in st.session_state:
     st.session_state.rag_chunks = []
-if "rag_vectorizer" not in st.session_state:
-    st.session_state.rag_vectorizer = None
-if "rag_matrix" not in st.session_state:
-    st.session_state.rag_matrix = None
+if "rag_embeddings" not in st.session_state:
+    st.session_state.rag_embeddings = None
 
 # ---- 登录门禁：每个用户用自己的用户名 + 密码 ----
 if not st.session_state.get("user"):
@@ -362,22 +369,21 @@ if prompt is not None:
             st.error("没读到文字：这个文件很可能是扫描件/图片版 PDF，里面没有文字层，AI 无法处理。")
             st.stop()
         try:
-            with st.spinner("正在切分并建立检索索引…"):
-                vectorizer, matrix = build_index(new_chunks)
+            with st.spinner("正在切分并建立向量索引…"):
+                embeddings = build_index(new_chunks)
         except ImportError:
             st.error(
-                "缺少 scikit-learn。请在 requirements.txt 里加上 scikit-learn 并重新部署"
-                "（本地运行：py -m pip install scikit-learn）。"
+                "缺少 sentence-transformers。请在 requirements.txt 里加上 sentence-transformers 并重新部署"
+                "（本地运行：py -m pip install sentence-transformers）。"
             )
             st.stop()
         except Exception as e:
-            st.error(f"建立检索索引失败：{e}")
+            st.error(f"建立向量索引失败：{e}")
             st.stop()
         st.session_state.doc_full = new_text
         st.session_state.doc_name = uploaded.name
         st.session_state.rag_chunks = new_chunks
-        st.session_state.rag_vectorizer = vectorizer
-        st.session_state.rag_matrix = matrix
+        st.session_state.rag_embeddings = embeddings
 
     # 2) 次数限制
     if st.session_state.count >= MAX_TURNS:
@@ -399,8 +405,7 @@ if prompt is not None:
     # 3) 检索最相关的原文片段
     hits = retrieve(
         st.session_state.rag_chunks,
-        st.session_state.rag_vectorizer,
-        st.session_state.rag_matrix,
+        st.session_state.rag_embeddings,
         user_text,
         TOP_K,
     )
