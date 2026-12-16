@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_DISPLAY_CHARS = 200000   # 侧边栏"查看全文"最多显示这么多字
 MAX_TURNS = 20               # 每个会话最多提问次数
 TOP_K = 4                    # 每次检索取最相关的几段
+SCORE_THRESHOLD = 0.3        # 低于这个相似度，当作"没搜到"
 CHUNK_TARGET = 200           # 每段目标字数
 CHUNK_MAX = 400              # 每段最大字数
 SUMMARY_WORDS = ("总结", "概括", "摘要", "概述", "主要内容", "讲了什么")
@@ -185,7 +186,7 @@ def retrieve(chunks, embeddings, question, top_k=TOP_K):
     )
     sims = (embeddings @ q.T).ravel()
     order = sims.argsort()[::-1]
-    return [chunks[i] for i in order[:top_k] if sims[i] > 0]
+    return [chunks[i] for i in order[:top_k] if sims[i] >= SCORE_THRESHOLD]
 
 
 def is_summary_question(q):
@@ -289,9 +290,12 @@ def build_messages(chunks, history):
     if chunks:
         ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in chunks)
         system = (
-            "你是一个严谨的文件问答助手。你只能依据下面提供的原文片段回答，"
-            "不要编造。回答时请注明出处（引用方括号里的来源）。"
-            "如果片段里没有答案，就直说「文档里没提到」。"
+            "你是一个严谨的文件问答助手。你只能依据下面提供的【原文片段】回答。\n"
+            "硬性规则：\n"
+            "1. 不允许使用片段以外的知识、常识或推测。\n"
+            "2. 每个结论都必须能在片段里找到依据，并注明出处（方括号里的来源）。\n"
+            "3. 如果片段里没有答案，你只能回复这一句：文档里没提到。\n"
+            "4. 不要猜测、不要补全、不要使用「可能」「大概」这类推测词。\n"
             "\n\n【原文片段开始】\n" + ctx + "\n【原文片段结束】"
         )
     else:
@@ -308,10 +312,40 @@ def stream_answer(chunks, history):
         model="deepseek-chat",
         messages=build_messages(chunks, history),
         stream=True,
+        temperature=0,
     )
     for chunk in stream:
         if chunk.choices and chunk.choices[0].delta.content:
             yield chunk.choices[0].delta.content
+
+
+def verify_grounded(context_chunks, question, answer):
+    """让模型检查回答是否完全由原文片段支持。返回 (grounded, reason)。"""
+    ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in context_chunks)
+    client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
+    try:
+        resp = client.chat.completions.create(
+            model="deepseek-chat",
+            response_format={"type": "json_object"},
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "你是严格的核查员，只输出 JSON。"},
+                {
+                    "role": "user",
+                    "content": (
+                        "问题：" + question
+                        + "\n\n原文片段：\n" + ctx
+                        + "\n\n回答：\n" + answer
+                        + "\n\n判断：回答是否完全由原文片段支持？"
+                        + '只返回 JSON：{"grounded": true/false, "reason": "..."}'
+                    ),
+                },
+            ],
+        )
+        data = json.loads(resp.choices[0].message.content)
+        return bool(data.get("grounded", False)), str(data.get("reason", ""))
+    except Exception:
+        return False, "核查失败"
 
 
 # ================= 页面 =================
@@ -590,6 +624,15 @@ if question is not None:
         except Exception as e:
             st.error(f"AI 调用失败：{e}")
             response = None
+
+        # 后验核查：回答是否完全由原文支持
+        if response:
+            verify_slot = st.empty()
+            with thinking_timer(verify_slot, "思考中"):
+                grounded, reason = verify_grounded(hits, user_text, response)
+            if not grounded:
+                st.warning(f"⚠️ 这个回答可能缺少原文依据：{reason}")
+
         with st.expander("查看引用的原文"):
             for r in hits:
                 st.caption(f"来源：{r['source']}")
