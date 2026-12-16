@@ -488,22 +488,27 @@ for i, msg in enumerate(st.session_state.messages):
 clarify = st.session_state.get("clarify")
 if clarify and prompt is None:
     with st.container(key="a_clarify"):
-        st.markdown(f"你问的是「**{clarify['question']}**」的哪一方面？")
+        st.markdown(f"你问的是「**{clarify['question']}**」的哪一方面？（可多选）")
         choice = st.pills(
-            "请选择你想了解的具体方面",
+            "请选择你想了解的具体方面（可多选）",
             clarify["options"],
+            selection_mode="multi",
             key="clarify_choice",
             label_visibility="collapsed",
         )
-        if st.button("都不是，我重新问", key="clarify_cancel"):
-            st.session_state.clarify = None
-            st.session_state.pop("clarify_choice", None)
-            st.rerun()
-    if choice:
-        st.session_state.clarify = None
-        st.session_state.pop("clarify_choice", None)
-        st.session_state.pending_question = f"{clarify['question']}：{choice}"
-        st.rerun()
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("按选中的回答", key="clarify_confirm", disabled=not choice):
+                st.session_state.clarify = None
+                st.session_state.pop("clarify_choice", None)
+                selected = "、".join(choice) if isinstance(choice, (list, tuple)) else str(choice)
+                st.session_state.pending_question = f"{clarify['question']}：{selected}"
+                st.rerun()
+        with c2:
+            if st.button("都不是，我重新问", key="clarify_cancel"):
+                st.session_state.clarify = None
+                st.session_state.pop("clarify_choice", None)
+                st.rerun()
 
 # ---- 处理新输入（含澄清后的追问） ----
 question = None
