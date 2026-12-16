@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import hmac
+import json
 import os
 import re
 import sys
@@ -28,6 +29,11 @@ TOP_K = 4                    # 每次检索取最相关的几段
 CHUNK_TARGET = 200           # 每段目标字数
 CHUNK_MAX = 400              # 每段最大字数
 SUMMARY_WORDS = ("总结", "概括", "摘要", "概述", "主要内容", "讲了什么")
+BROAD_WORDS = (
+    "金额", "价格", "费用", "保证金", "负责人", "时间", "日期", "期限",
+    "资质", "资格", "业绩", "要求", "条件", "评分", "分值", "权重",
+    "废标", "投标人", "付款", "比例",
+)
 
 
 def get_setting(name, local_file=None):
@@ -184,6 +190,50 @@ def retrieve(chunks, embeddings, question, top_k=TOP_K):
 
 def is_summary_question(q):
     return any(w in q for w in SUMMARY_WORDS)
+
+
+def is_broad_question(q):
+    """问题很短、只说了宽泛概念（金额/负责人等）时，先让用户选具体方面。"""
+    q = q.strip().strip("？?。.!！，,")
+    if not q:
+        return False
+    return len(q) <= 6 and any(w in q for w in BROAD_WORDS)
+
+
+def generate_clarify_options(chunks, embeddings, question):
+    """根据检索到的片段，让 AI 列出几个相关的具体方面，供用户选择。"""
+    hits = retrieve(chunks, embeddings, question, 8)
+    if not hits:
+        return []
+    ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in hits)
+    client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
+    resp = client.chat.completions.create(
+        model="deepseek-chat",
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": "你是文件问答助手，只输出合法 JSON。"},
+            {
+                "role": "user",
+                "content": (
+                    f"用户想知道「{question}」相关内容。根据下面的文档片段，"
+                    "列出与这个问题相关的几个具体方面（最多 6 个），每个用简短的中文标签"
+                    "（例如：合同金额、投标保证金、最高投标限价）。"
+                    '只返回 JSON，格式：{"options": ["标签1", "标签2"]}\n\n' + ctx
+                ),
+            },
+        ],
+    )
+    try:
+        data = json.loads(resp.choices[0].message.content)
+        opts = data.get("options", [])
+    except Exception:
+        return []
+    result = []
+    for o in opts:
+        o = str(o).strip()
+        if o and o not in result:
+            result.append(o)
+    return result[:6]
 
 
 def sample_chunks(chunks, k=8):
@@ -379,6 +429,9 @@ prompt = st.chat_input(
     submit_mode="disable",
 )
 
+if prompt is not None:
+    st.session_state.pop("clarify", None)   # 用户直接输了新问题，取消之前的澄清
+
 # ---- 标题：没有历史且本次没提交时才显示 ----
 if not st.session_state.messages and prompt is None:
     st.title("文件问答助手")
@@ -397,10 +450,40 @@ for i, msg in enumerate(st.session_state.messages):
                     st.caption(f"来源：{r['source']}")
                     st.text(r["text"])
 
-# ---- 处理新输入 ----
+# ---- 澄清：宽泛问题先列几个相关方面 ----
+clarify = st.session_state.get("clarify")
+if clarify and prompt is None:
+    with st.container(key="a_clarify"):
+        st.markdown(f"你问的是「**{clarify['question']}**」的哪一方面？")
+        choice = st.pills(
+            "请选择你想了解的具体方面",
+            clarify["options"],
+            key="clarify_choice",
+            label_visibility="collapsed",
+        )
+        if st.button("都不是，我重新问", key="clarify_cancel"):
+            st.session_state.clarify = None
+            st.session_state.pop("clarify_choice", None)
+            st.rerun()
+    if choice:
+        st.session_state.clarify = None
+        st.session_state.pop("clarify_choice", None)
+        st.session_state.pending_question = f"{clarify['question']}：{choice}"
+        st.rerun()
+
+# ---- 处理新输入（含澄清后的追问） ----
+question = None
+files = []
 if prompt is not None:
-    user_text = getattr(prompt, "text", "") or ""
+    question = getattr(prompt, "text", "") or ""
     files = getattr(prompt, "files", []) or []
+else:
+    pending = st.session_state.pop("pending_question", None)
+    if pending:
+        question = pending
+
+if question is not None:
+    user_text = question
 
     # 1) 处理上传的文件：切分 + 建检索索引
     if files:
@@ -447,6 +530,30 @@ if prompt is not None:
             default_summary = True
         else:
             user_text = "请先上传一份文件。"
+
+    # 2.5) 宽泛问题：先列几个相关方面，让用户选
+    if not default_summary and is_broad_question(user_text):
+        clarify_slot = st.empty()
+        try:
+            with thinking_timer(clarify_slot, "思考中"):
+                options = generate_clarify_options(
+                    st.session_state.rag_chunks,
+                    st.session_state.rag_embeddings,
+                    user_text,
+                )
+        except Exception:
+            options = []
+        if len(options) >= 2:
+            st.session_state.messages.append(
+                {
+                    "role": "user",
+                    "content": user_text,
+                    "file": (files[0].name if files else None),
+                }
+            )
+            st.session_state.clarify = {"question": user_text, "options": options}
+            st.session_state.pop("clarify_choice", None)
+            st.rerun()
 
     # 3) 检索最相关的原文片段
     hits = retrieve(
