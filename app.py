@@ -35,6 +35,7 @@ BROAD_WORDS = (
     "资质", "资格", "业绩", "要求", "条件", "评分", "分值", "权重",
     "废标", "投标人", "付款", "比例",
 )
+REF_WORDS = ("它", "这个", "那个", "上述", "前面", "其中", "这些", "那些", "呢", "还有", "然后")
 
 
 def get_setting(name, local_file=None):
@@ -177,7 +178,21 @@ def build_index(chunks):
     return model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
 
 
-def retrieve(chunks, embeddings, question, top_k=TOP_K):
+def keyword_scores(chunks, question):
+    """按关键词/数字在片段中的命中率打分。"""
+    tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]+", question)
+    if not tokens:
+        return [0.0] * len(chunks)
+    out = []
+    for c in chunks:
+        text = c["text"]
+        hit = sum(1 for t in tokens if t in text)
+        out.append(hit / len(tokens))
+    return out
+
+
+def retrieve_candidates(chunks, embeddings, question, top_n=20):
+    """混合召回：向量相似度 + 关键词命中，返回去重后的候选下标。"""
     model = get_embedder()
     q = model.encode(
         ["为这个句子生成表示以用于检索相关文章：" + question],
@@ -185,8 +200,101 @@ def retrieve(chunks, embeddings, question, top_k=TOP_K):
         show_progress_bar=False,
     )
     sims = (embeddings @ q.T).ravel()
-    order = sims.argsort()[::-1]
-    return [chunks[i] for i in order[:top_k] if sims[i] >= SCORE_THRESHOLD]
+
+    vector_idx = [int(i) for i in sims.argsort()[::-1][:top_n] if sims[i] >= SCORE_THRESHOLD]
+
+    kw = keyword_scores(chunks, question)
+    kw_idx = []
+    for j in sorted(range(len(chunks)), key=lambda x: kw[x], reverse=True)[:top_n]:
+        if kw[j] > 0:
+            kw_idx.append(j)
+
+    seen = set()
+    candidates = []
+    for i in vector_idx + kw_idx:
+        if i not in seen:
+            seen.add(i)
+            candidates.append(i)
+    return candidates
+
+
+def rerank_candidates(chunks, candidate_indices, question, top_k=TOP_K):
+    """用 DeepSeek 对候选片段重排序，返回最相关的 top_k 个片段。"""
+    if not candidate_indices:
+        return []
+    if len(candidate_indices) <= top_k:
+        return [chunks[i] for i in candidate_indices]
+
+    items = "\n\n".join(
+        f"[{n}] {chunks[i]['text']}" for n, i in enumerate(candidate_indices)
+    )
+    client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
+    try:
+        resp = client.chat.completions.create(
+            model="deepseek-chat",
+            response_format={"type": "json_object"},
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "你是检索结果重排序器，只输出 JSON。"},
+                {
+                    "role": "user",
+                    "content": (
+                        f"问题：{question}\n\n候选片段（编号在方括号里）：\n{items}\n\n"
+                        f"请选出与问题最相关的 {top_k} 个片段，按相关度从高到低排序。"
+                        '只返回 JSON：{"top": [编号1, 编号2, ...]}'
+                    ),
+                },
+            ],
+        )
+        data = json.loads(resp.choices[0].message.content)
+        top = data.get("top", [])
+    except Exception:
+        top = []
+
+    picked = []
+    seen = set()
+    for n in top:
+        try:
+            n = int(n)
+        except Exception:
+            continue
+        if 0 <= n < len(candidate_indices) and n not in seen:
+            seen.add(n)
+            picked.append(chunks[candidate_indices[n]])
+    if not picked:
+        return [chunks[i] for i in candidate_indices[:top_k]]
+    return picked[:top_k]
+
+
+def rewrite_query(question, history):
+    """结合对话历史，把追问改写成独立问题。"""
+    if not history:
+        return question
+    q = question.strip()
+    if not (len(q) <= 8 or any(w in q for w in REF_WORDS)):
+        return question
+    recent = history[-6:]
+    ctx = "\n".join(f"{m['role']}：{m['content']}" for m in recent)
+    client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
+    try:
+        resp = client.chat.completions.create(
+            model="deepseek-chat",
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "你把用户的追问改写成不依赖上下文、可以独立理解的完整问题。只输出改写后的问题，不要解释。",
+                },
+                {
+                    "role": "user",
+                    "content": f"对话历史：\n{ctx}\n\n当前问题：{question}\n\n改写后的问题：",
+                },
+            ],
+        )
+        new_q = resp.choices[0].message.content.strip()
+        return new_q or question
+    except Exception:
+        return question
 
 
 def is_summary_question(q):
@@ -203,7 +311,8 @@ def is_broad_question(q):
 
 def generate_clarify_options(chunks, embeddings, question):
     """根据检索到的片段，让 AI 列出几个相关的具体方面，供用户选择。"""
-    hits = retrieve(chunks, embeddings, question, 8)
+    indices = retrieve_candidates(chunks, embeddings, question, 20)
+    hits = [chunks[i] for i in indices[:8]]
     if not hits:
         return []
     ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in hits)
@@ -594,13 +703,22 @@ if question is not None:
             st.session_state.pop("clarify_choice", None)
             st.rerun()
 
-    # 3) 检索最相关的原文片段
-    hits = retrieve(
-        st.session_state.rag_chunks,
-        st.session_state.rag_embeddings,
-        user_text,
-        TOP_K,
-    )
+    # 3) 查询改写 → 混合召回 → 重排序
+    search_slot = st.empty()
+    with thinking_timer(search_slot, "思考中"):
+        search_query = rewrite_query(user_text, st.session_state.messages)
+        cand = retrieve_candidates(
+            st.session_state.rag_chunks,
+            st.session_state.rag_embeddings,
+            search_query,
+            20,
+        )
+        hits = rerank_candidates(
+            st.session_state.rag_chunks,
+            cand,
+            search_query,
+            TOP_K,
+        ) if cand else []
     if not hits and (default_summary or is_summary_question(user_text)):
         hits = sample_chunks(st.session_state.rag_chunks, 8)
     if not hits:
