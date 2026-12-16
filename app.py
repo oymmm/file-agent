@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 # app.py —— 对话型文件问答助手（Streamlit + DeepSeek + RAG 检索，微信式气泡）
+import contextlib
 import hashlib
 import hmac
 import os
 import re
 import sys
 import tempfile
+import threading
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -190,6 +193,48 @@ def sample_chunks(chunks, k=8):
     return [chunks[int(i * step)] for i in range(k)]
 
 
+def _start_ticker(placeholder, label):
+    """后台每 0.1 秒刷新「思考中 X.Xs」。返回 (停止事件, 线程)。"""
+    from streamlit.runtime.scriptrunner_utils.script_run_context import (
+        add_script_run_ctx,
+        get_script_run_ctx,
+    )
+
+    ctx = get_script_run_ctx()
+    stop = threading.Event()
+    start = time.time()
+
+    def ticker():
+        try:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        except Exception:
+            return
+        while not stop.is_set():
+            try:
+                placeholder.markdown(f"{label} {time.time() - start:.1f}s")
+            except Exception:
+                return
+            time.sleep(0.1)
+
+    t = threading.Thread(target=ticker, daemon=True)
+    t.start()
+    return stop, t
+
+
+@contextlib.contextmanager
+def thinking_timer(placeholder, label="思考中"):
+    stop, t = _start_ticker(placeholder, label)
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+        try:
+            placeholder.empty()
+        except Exception:
+            pass
+
+
 def build_messages(chunks, history):
     if chunks:
         ctx = "\n\n".join(f"[来源：{c['source']}]\n{c['text']}" for c in chunks)
@@ -368,8 +413,9 @@ if prompt is not None:
         if not new_text.strip():
             st.error("没读到文字：这个文件很可能是扫描件/图片版 PDF，里面没有文字层，AI 无法处理。")
             st.stop()
+        idx_slot = st.empty()
         try:
-            with st.spinner("正在切分并建立向量索引…"):
+            with thinking_timer(idx_slot, "思考中"):
                 embeddings = build_index(new_chunks)
         except ImportError:
             st.error(
@@ -428,14 +474,15 @@ if prompt is not None:
 
     # 4) 生成回复（只把检索到的片段发给 AI）
     with st.container(key=f"a_{user_index + 1}"):
-        with st.spinner("AI 正在回答…"):
-            try:
+        answer_slot = st.empty()
+        try:
+            with thinking_timer(answer_slot, "思考中"):
                 response = st.write_stream(
                     stream_answer(hits, st.session_state.messages)
                 )
-            except Exception as e:
-                st.error(f"AI 调用失败：{e}")
-                response = None
+        except Exception as e:
+            st.error(f"AI 调用失败：{e}")
+            response = None
         with st.expander("查看引用的原文"):
             for r in hits:
                 st.caption(f"来源：{r['source']}")
