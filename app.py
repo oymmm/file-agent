@@ -36,6 +36,7 @@ BROAD_WORDS = (
     "废标", "投标人", "付款", "比例",
 )
 REF_WORDS = ("它", "这个", "那个", "上述", "前面", "其中", "这些", "那些", "呢", "还有", "然后")
+PRONOUN_WORDS = ("它", "这个", "那个", "上述", "这些", "那些", "其中")
 
 
 def get_setting(name, local_file=None):
@@ -86,6 +87,12 @@ def clear_chat_state():
     st.session_state.count = 0
     st.session_state.rag_chunks = []
     st.session_state.rag_embeddings = None
+    st.session_state.pop("clarify", None)
+    st.session_state.pop("ref_clarify", None)
+    st.session_state.pop("pending_question", None)
+    st.session_state.pop("clarify_choice", None)
+    st.session_state.pop("ref_choice", None)
+    st.session_state.pop("skip_ref", None)
 
 
 def _split_sentences(text):
@@ -295,6 +302,52 @@ def rewrite_query(question, history):
         return new_q or question
     except Exception:
         return question
+
+
+def needs_reference(question, history):
+    """问题里含指代词，且存在历史对话时，需要先确认指代对象。"""
+    if not history:
+        return False
+    q = question.strip()
+    return any(w in q for w in PRONOUN_WORDS)
+
+
+def detect_reference_candidates(question, history):
+    """从对话历史里找出用户可能指代的 1~3 个具体对象。"""
+    if not history:
+        return []
+    recent = history[-6:]
+    ctx = "\n".join(f"{m['role']}：{m['content']}" for m in recent)
+    client = OpenAI(api_key=API_KEY, base_url="https://api.deepseek.com")
+    try:
+        resp = client.chat.completions.create(
+            model="deepseek-chat",
+            response_format={"type": "json_object"},
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "你是对话理解助手，只输出 JSON。"},
+                {
+                    "role": "user",
+                    "content": (
+                        f"对话历史：\n{ctx}\n\n用户当前问题：{question}\n\n"
+                        "这个问题里可能有指代词（它/这个/那个/上述…）。"
+                        "请根据对话历史，列出用户最可能指代的 1~3 个具体对象"
+                        "（用简短的中文标签，尽量用对话里出现过的说法）。"
+                        '只返回 JSON：{"candidates": ["对象1", "对象2"]}'
+                    ),
+                },
+            ],
+        )
+        data = json.loads(resp.choices[0].message.content)
+        cands = data.get("candidates", [])
+    except Exception:
+        return []
+    result = []
+    for c in cands:
+        c = str(c).strip()
+        if c and c not in result:
+            result.append(c)
+    return result[:3]
 
 
 def is_summary_question(q):
@@ -574,6 +627,7 @@ prompt = st.chat_input(
 
 if prompt is not None:
     st.session_state.pop("clarify", None)   # 用户直接输了新问题，取消之前的澄清
+    st.session_state.pop("ref_clarify", None)
 
 # ---- 标题：没有历史且本次没提交时才显示 ----
 if not st.session_state.messages and prompt is None:
@@ -617,6 +671,32 @@ if clarify and prompt is None:
             if st.button("都不是，我重新问", key="clarify_cancel"):
                 st.session_state.clarify = None
                 st.session_state.pop("clarify_choice", None)
+                st.rerun()
+
+# ---- 指代确认：把"它/这个"指代的对象先问清楚 ----
+ref = st.session_state.get("ref_clarify")
+if ref and prompt is None:
+    with st.container(key="a_ref"):
+        st.markdown(f"你说的「**{ref['question']}**」里，指的是下面哪一个？")
+        choice = st.pills(
+            "请选择指代对象（单选）",
+            ref["candidates"],
+            selection_mode="single",
+            key="ref_choice",
+            label_visibility="collapsed",
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("就是它，回答", key="ref_confirm", disabled=not choice):
+                st.session_state.ref_clarify = None
+                st.session_state.pop("ref_choice", None)
+                st.session_state.pending_question = f"关于「{choice}」：{ref['question']}"
+                st.session_state.skip_ref = True
+                st.rerun()
+        with c2:
+            if st.button("都不是，我重新说", key="ref_cancel"):
+                st.session_state.ref_clarify = None
+                st.session_state.pop("ref_choice", None)
                 st.rerun()
 
 # ---- 处理新输入（含澄清后的追问） ----
@@ -701,6 +781,27 @@ if question is not None:
             )
             st.session_state.clarify = {"question": user_text, "options": options}
             st.session_state.pop("clarify_choice", None)
+            st.rerun()
+
+    # 2.6) 指代确认：问题含指代词时，先确认指代对象
+    skip_ref = st.session_state.pop("skip_ref", False)
+    if (not default_summary and not skip_ref and needs_reference(user_text, st.session_state.messages)):
+        ref_slot = st.empty()
+        try:
+            with thinking_timer(ref_slot, "思考中"):
+                ref_cands = detect_reference_candidates(user_text, st.session_state.messages)
+        except Exception:
+            ref_cands = []
+        if len(ref_cands) >= 2:
+            st.session_state.messages.append(
+                {
+                    "role": "user",
+                    "content": user_text,
+                    "file": (files[0].name if files else None),
+                }
+            )
+            st.session_state.ref_clarify = {"question": user_text, "candidates": ref_cands}
+            st.session_state.pop("ref_choice", None)
             st.rerun()
 
     # 3) 查询改写 → 混合召回 → 重排序
