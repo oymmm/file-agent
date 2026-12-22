@@ -274,11 +274,11 @@ def rerank_candidates(chunks, candidate_indices, question, top_k=TOP_K):
 
 
 def rewrite_query(question, history):
-    """结合对话历史，把追问改写成独立问题。"""
+    """结合对话历史，把含指代/省略的追问改写成独立问题。"""
     if not history:
         return question
     q = question.strip()
-    if not (len(q) <= 8 or any(w in q for w in REF_WORDS)):
+    if not any(w in q for w in REF_WORDS):
         return question
     recent = history[-6:]
     ctx = "\n".join(f"{m['role']}：{m['content']}" for m in recent)
@@ -824,10 +824,13 @@ if question is not None:
             st.session_state.pop("ref_choice", None)
             st.rerun()
 
-    # 3) 查询改写 → 混合召回 → 重排序
+    # 3) 查询改写（指代确认过的就不再改写）→ 混合召回 → 重排序
     search_slot = st.empty()
     with thinking_timer(search_slot, "思考中"):
-        search_query = rewrite_query(user_text, st.session_state.messages)
+        if skip_ref:
+            search_query = user_text
+        else:
+            search_query = rewrite_query(user_text, st.session_state.messages)
         cand = retrieve_candidates(
             st.session_state.rag_chunks,
             st.session_state.rag_embeddings,
