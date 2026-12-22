@@ -125,10 +125,10 @@ def make_chunks(blocks, source, target=CHUNK_TARGET, max_len=CHUNK_MAX):
     return chunks
 
 
-def read_file(path):
+def read_file(path, display_name=None):
     """返回 (全文, 分块列表)。分块 = [{"text": ..., "source": ...}, ...]"""
     lower = path.lower()
-    name = os.path.basename(path)
+    name = display_name or os.path.basename(path)
     if lower.endswith(".docx"):
         doc = docx.Document(path)
         lines = [p.text for p in doc.paragraphs]
@@ -163,7 +163,7 @@ def extract_uploaded(uploaded):
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
             f.write(uploaded.getvalue())
             temp_path = f.name
-        return read_file(temp_path)
+        return read_file(temp_path, uploaded.name)
     finally:
         if temp_path and os.path.exists(temp_path):
             try:
@@ -458,6 +458,7 @@ def build_messages(chunks, history):
             "2. 每个结论都必须能在片段里找到依据，并注明出处（方括号里的来源）。\n"
             "3. 如果片段里没有答案，你只能回复这一句：文档里没提到。\n"
             "4. 不要猜测、不要补全、不要使用「可能」「大概」这类推测词。\n"
+            "5. 引用出处时，文件名和页码必须原样照抄片段标签里的内容；页码一律使用标签里的 PDF 页序，不要使用正文里的页码数字。\n"
             "\n\n【原文片段开始】\n" + ctx + "\n【原文片段结束】"
         )
     else:
@@ -508,6 +509,24 @@ def verify_grounded(context_chunks, question, answer):
         return bool(data.get("grounded", False)), str(data.get("reason", ""))
     except Exception:
         return False, "核查失败"
+
+
+def gather_evidence(hits, messages, max_messages=6):
+    """当前检索片段 + 最近历史回答引用过的片段（去重）。"""
+    seen = set()
+    evidence = []
+    for r in hits:
+        key = (r.get("source", ""), r.get("text", ""))
+        if key not in seen:
+            seen.add(key)
+            evidence.append(r)
+    for m in messages[-max_messages:]:
+        for r in (m.get("refs") or []):
+            key = (r.get("source", ""), r.get("text", ""))
+            if key not in seen:
+                seen.add(key)
+                evidence.append(r)
+    return evidence
 
 
 # ================= 页面 =================
@@ -607,6 +626,7 @@ with st.sidebar:
         st.caption(
             f"全文 {len(st.session_state.doc_full)} 字，切分 {len(st.session_state.rag_chunks)} 段"
         )
+        st.caption("引用里的页码为 PDF 页序。")
         with st.expander("查看全文"):
             st.text_area(
                 "全文",
@@ -849,11 +869,12 @@ if question is not None:
             st.error(f"AI 调用失败：{e}")
             response = None
 
-        # 后验核查：回答是否完全由原文支持
+        # 后验核查：回答是否完全由原文支持（同时参考历史回答引用过的片段）
         if response:
+            evidence = gather_evidence(hits, st.session_state.messages, 6)
             verify_slot = st.empty()
             with thinking_timer(verify_slot, "思考中"):
-                grounded, reason = verify_grounded(hits, user_text, response)
+                grounded, reason = verify_grounded(evidence, user_text, response)
             if not grounded:
                 st.warning(f"⚠️ 这个回答可能缺少原文依据：{reason}")
 
